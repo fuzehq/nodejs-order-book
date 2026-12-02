@@ -394,8 +394,11 @@ A `snapshot` represents the state of the order book at a specific point in time.
  - `asks`: List of ask orders, each with a `price` and a list of associated `orders`.
  - `bids`: List of bid orders, each with a `price` and a list of associated `orders`.
  - `stopBook`: an object with `bids` and `asks` properties related to every `StopOrder` in the orderbook.
+ - `marketPrice`: the current market price used when evaluating conditional orders. It is `0` until the first trade.
  - `ts`: A timestamp indicating when the snapshot was taken, in Unix timestamp format.
  - `lastOp`: The id of the last operation included in the snapshot
+
+Empty legacy snapshots created before `marketPrice` was persisted remain accepted. Non-empty legacy limit-only snapshots require `allowLegacySnapshot: true`; this uses the old defaults for state such as `postOnly`, so books that used those options should be rebuilt from their journal. Legacy snapshots are always rejected when conditional orders are enabled or the snapshot contains stop orders because the missing price cannot be reconstructed safely.
 
 Snapshots are crucial for restoring the order book to a previous state. The orderbook can restore from a snapshot before processing any journal logs, ensuring consistency and accuracy.
 After taking the snapshot, you can safely remove all logs preceding the `lastOp` id.
