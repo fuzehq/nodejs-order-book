@@ -12,8 +12,11 @@ import {
 	type IStopLimitOrder,
 	type IStopMarketOrder,
 	type JournalLog,
+	type LegacySnapshot,
 	OrderType,
+	type SerializedSnapshot,
 	Side,
+	type Snapshot,
 	type StopOrder,
 	TimeInForce,
 } from "../src/types";
@@ -41,6 +44,16 @@ const addDepth = (
 			price: BigNumber(index),
 		});
 		if (journal != null && response.log != null) journal.push(response.log);
+	}
+};
+
+const assertInvalidSnapshot = (restore: () => OrderBook): void => {
+	try {
+		restore();
+		assert.fail("expected invalid snapshot to throw");
+	} catch (error) {
+		assert.equal(error?.message, ErrorMessages.INVALID_SNAPSHOT);
+		assert.equal(error?.code, ErrorCodes.INVALID_SNAPSHOT);
 	}
 };
 
@@ -1925,6 +1938,490 @@ void test("orderbook restore from snapshot", () => {
 
 		const ob2 = new OrderBook({ snapshot, journal, enableJournaling: true });
 		assert.equal(ob2.lastOp, lastOp + 30); // every run add 10 additional orders
+	}
+});
+
+void test("orderbook restores market price from snapshot", () => {
+	assert.equal(new OrderBook().snapshot().marketPrice.toNumber(), 0);
+
+	const ob = new OrderBook();
+	ob.limit({
+		id: "ask-100",
+		side: Side.SELL,
+		size: BigNumber(2),
+		price: BigNumber("100.00000001"),
+	});
+	ob.limit({
+		id: "initial-trade",
+		side: Side.BUY,
+		size: BigNumber(1),
+		price: BigNumber("100.00000001"),
+	});
+
+	const snapshot = ob.snapshot();
+	const restored = new OrderBook({ snapshot });
+
+	assert.equal(snapshot.marketPrice.toString(), "100.00000001");
+	assert.equal(restored.marketPrice.toString(), "100.00000001");
+});
+
+void test("orderbook restores complete limit-order state from JSON", () => {
+	const ob = new OrderBook();
+	ob.limit({
+		id: "ask-100",
+		side: Side.SELL,
+		size: BigNumber(3),
+		price: BigNumber("100.00000001"),
+	});
+	ob.limit({
+		id: "initial-trade",
+		side: Side.BUY,
+		size: BigNumber(1),
+		price: BigNumber("100.00000001"),
+	});
+	ob.limit({
+		id: "post-only",
+		side: Side.BUY,
+		size: BigNumber(2),
+		price: BigNumber(90),
+		postOnly: true,
+	});
+
+	const snapshot: SerializedSnapshot = JSON.parse(
+		JSON.stringify(ob.snapshot()),
+	);
+	const restored = new OrderBook({ snapshot });
+
+	assert.equal(restored.marketPrice.toString(), "100.00000001");
+	assert.equal(restored.order("ask-100")?.size.toNumber(), 2);
+	assert.equal(snapshot.bids[0].orders[0].postOnly, true);
+	assert.equal(
+		restored.modify("post-only", { price: BigNumber(110) }).err?.code,
+		ErrorCodes.LIMIT_ORDER_POST_ONLY,
+	);
+	const response = restored.market({ side: Side.BUY, size: BigNumber(1) });
+	assert.equal(response.err, null);
+	assert.equal(response.partial?.id, "ask-100");
+	assert.equal(restored.order("ask-100")?.size.toNumber(), 1);
+});
+
+void test("restored conditional orders use the snapshotted market price", () => {
+	const buildScenario = (): OrderBook => {
+		const ob = new OrderBook({ experimentalConditionalOrders: true });
+		ob.limit({
+			id: "ask-100",
+			side: Side.SELL,
+			size: BigNumber(2),
+			price: BigNumber(100),
+		});
+		ob.limit({
+			id: "initial-trade",
+			side: Side.BUY,
+			size: BigNumber(1),
+			price: BigNumber(100),
+		});
+		for (const stopPrice of [95, 90, 50, 30]) {
+			ob.stopMarket({
+				id: `sell-stop-${stopPrice}`,
+				side: Side.SELL,
+				size: BigNumber(1),
+				stopPrice: BigNumber(stopPrice),
+			});
+		}
+		ob.limit({
+			id: "bid-90",
+			side: Side.BUY,
+			size: BigNumber(5),
+			price: BigNumber(90),
+		});
+		return ob;
+	};
+	const tradeAt90 = (ob: OrderBook, id: string): string[] =>
+		ob
+			.limit({
+				id,
+				side: Side.SELL,
+				size: BigNumber(1),
+				price: BigNumber(90),
+			})
+			.activated.map((order) => order.id);
+
+	const control = buildScenario();
+	const restored = new OrderBook({
+		snapshot: buildScenario().snapshot(),
+		experimentalConditionalOrders: true,
+	});
+
+	assert.deepStrictEqual(tradeAt90(control, "control-trade"), [
+		"sell-stop-90",
+		"sell-stop-95",
+	]);
+	assert.deepStrictEqual(tradeAt90(restored, "restored-trade"), [
+		"sell-stop-90",
+		"sell-stop-95",
+	]);
+});
+
+void test("legacy snapshots are limited to non-conditional books", () => {
+	const source = new OrderBook();
+	source.limit({
+		id: "bid-90",
+		side: Side.BUY,
+		size: BigNumber(2),
+		price: BigNumber(90),
+	});
+	const toLegacySnapshot = (snapshot: Snapshot): LegacySnapshot => {
+		const stripSnapshotState = (
+			order: Snapshot["bids"][number]["orders"][number],
+		) => {
+			const {
+				postOnly: _postOnly,
+				ocoStopPrice: _ocoStopPrice,
+				...legacy
+			} = order;
+			return legacy;
+		};
+		const { marketPrice: _marketPrice, ...legacySnapshot } = snapshot;
+		return {
+			...legacySnapshot,
+			bids: snapshot.bids.map((level) => ({
+				...level,
+				orders: level.orders.map(stripSnapshotState),
+			})),
+			asks: snapshot.asks.map((level) => ({
+				...level,
+				orders: level.orders.map(stripSnapshotState),
+			})),
+		};
+	};
+	const legacySnapshot = toLegacySnapshot(source.snapshot());
+	assertInvalidSnapshot(() => new OrderBook({ snapshot: legacySnapshot }));
+	const restored = new OrderBook({
+		snapshot: legacySnapshot,
+		allowLegacySnapshot: true,
+	});
+
+	assert.deepStrictEqual(source.depth(), restored.depth());
+	assert.equal(restored.marketPrice.toNumber(), 0);
+	assert.equal(restored.snapshot().marketPrice.toNumber(), 0);
+	assertInvalidSnapshot(
+		() =>
+			new OrderBook({
+				snapshot: legacySnapshot,
+				allowLegacySnapshot: true,
+				experimentalConditionalOrders: true,
+			}),
+	);
+
+	const conditionalSource = new OrderBook({
+		experimentalConditionalOrders: true,
+	});
+	conditionalSource.stopMarket({
+		id: "buy-stop-100",
+		side: Side.BUY,
+		size: BigNumber(1),
+		stopPrice: BigNumber(100),
+	});
+	const legacyConditionalSnapshot = toLegacySnapshot(
+		conditionalSource.snapshot(),
+	);
+	assertInvalidSnapshot(
+		() =>
+			new OrderBook({
+				snapshot: legacyConditionalSnapshot,
+				allowLegacySnapshot: true,
+			}),
+	);
+});
+
+void test("JSON snapshots preserve OCO linkage", () => {
+	const source = new OrderBook({ experimentalConditionalOrders: true });
+	source.limit({
+		id: "ask-100",
+		side: Side.SELL,
+		size: BigNumber(1),
+		price: BigNumber(100),
+	});
+	source.market({ side: Side.BUY, size: BigNumber(1) });
+	source.oco({
+		id: "oco",
+		side: Side.SELL,
+		size: BigNumber(1),
+		price: BigNumber(110),
+		stopPrice: BigNumber(90),
+		stopLimitPrice: BigNumber(85),
+	});
+
+	const snapshot: SerializedSnapshot = JSON.parse(
+		JSON.stringify(source.snapshot()),
+	);
+	assert.equal(snapshot.asks[0].orders[0].ocoStopPrice?.toString(), "90");
+	const orphanedOco: SerializedSnapshot = JSON.parse(JSON.stringify(snapshot));
+	orphanedOco.stopBook = { asks: [], bids: [] };
+	assertInvalidSnapshot(
+		() =>
+			new OrderBook({
+				snapshot: orphanedOco,
+				experimentalConditionalOrders: true,
+			}),
+	);
+	const restored = new OrderBook({
+		snapshot,
+		experimentalConditionalOrders: true,
+	});
+	const canceled = restored.cancel("oco");
+
+	assert.equal(canceled?.order.id, "oco");
+	assert.equal(canceled?.stopOrder?.id, "oco");
+	assert.deepStrictEqual(restored.snapshot().stopBook, { asks: [], bids: [] });
+});
+
+void test("OCO only links stop legs to untouched resting limits", () => {
+	const buildBook = (bidSize = 0): OrderBook => {
+		const ob = new OrderBook({ experimentalConditionalOrders: true });
+		ob.limit({
+			id: "seed-ask",
+			side: Side.SELL,
+			size: BigNumber(1),
+			price: BigNumber(100),
+		});
+		ob.market({ side: Side.BUY, size: BigNumber(1) });
+		if (bidSize > 0) {
+			ob.limit({
+				id: "crossing-bid",
+				side: Side.BUY,
+				size: BigNumber(bidSize),
+				price: BigNumber(105),
+			});
+		}
+		return ob;
+	};
+	const restore = (ob: OrderBook): OrderBook =>
+		new OrderBook({
+			snapshot: ob.snapshot(),
+			experimentalConditionalOrders: true,
+		});
+
+	const filled = buildBook(1);
+	assert.equal(
+		filled.oco({
+			id: "filled-oco",
+			side: Side.SELL,
+			size: BigNumber(1),
+			price: BigNumber(105),
+			stopPrice: BigNumber(90),
+			stopLimitPrice: BigNumber(85),
+		}).err,
+		null,
+	);
+	assert.equal(filled.order("filled-oco"), undefined);
+	assert.deepStrictEqual(restore(filled).snapshot().stopBook, {
+		asks: [],
+		bids: [],
+	});
+
+	const partiallyFilled = buildBook(1);
+	partiallyFilled.oco({
+		id: "partial-oco",
+		side: Side.SELL,
+		size: BigNumber(2),
+		price: BigNumber(105),
+		stopPrice: BigNumber(90),
+		stopLimitPrice: BigNumber(85),
+	});
+	const partialSnapshot = partiallyFilled.snapshot();
+	assert.equal(partialSnapshot.asks[0].orders[0].ocoStopPrice, undefined);
+	assert.equal(
+		restore(partiallyFilled).order("partial-oco")?.size.toNumber(),
+		1,
+	);
+
+	const immediateOrCancel = buildBook();
+	immediateOrCancel.oco({
+		id: "ioc-oco",
+		side: Side.SELL,
+		size: BigNumber(1),
+		price: BigNumber(110),
+		stopPrice: BigNumber(90),
+		stopLimitPrice: BigNumber(85),
+		timeInForce: TimeInForce.IOC,
+	});
+	assert.equal(immediateOrCancel.order("ioc-oco"), undefined);
+	assert.deepStrictEqual(restore(immediateOrCancel).snapshot().stopBook, {
+		asks: [],
+		bids: [],
+	});
+
+	const modified = buildBook();
+	modified.oco({
+		id: "modified-oco",
+		side: Side.SELL,
+		size: BigNumber(1),
+		price: BigNumber(110),
+		stopPrice: BigNumber(90),
+		stopLimitPrice: BigNumber(85),
+	});
+	assert.equal(
+		modified.modify("modified-oco", { price: BigNumber(115) }).err,
+		null,
+	);
+	assert.deepStrictEqual(modified.snapshot().stopBook, { asks: [], bids: [] });
+	assert.equal(restore(modified).order("modified-oco")?.price.toNumber(), 115);
+});
+
+void test("orderbook rejects non-finite values before they enter snapshots", () => {
+	const ob = new OrderBook({ experimentalConditionalOrders: true });
+	ob.limit({
+		id: "seed-ask",
+		side: Side.SELL,
+		size: BigNumber(1),
+		price: BigNumber(100),
+	});
+	ob.market({ side: Side.BUY, size: BigNumber(1) });
+	const infinity = BigNumber(Number.POSITIVE_INFINITY);
+
+	assert.equal(
+		ob.limit({
+			id: "infinite-price",
+			side: Side.BUY,
+			size: BigNumber(1),
+			price: infinity,
+		}).err?.code,
+		ErrorCodes.INVALID_PRICE,
+	);
+	assert.equal(
+		ob.limit({
+			id: "infinite-size",
+			side: Side.BUY,
+			size: infinity,
+			price: BigNumber(90),
+		}).err?.code,
+		ErrorCodes.INVALID_QUANTITY,
+	);
+	assert.equal(
+		ob.market({ side: Side.BUY, size: infinity }).err?.code,
+		ErrorCodes.INSUFFICIENT_QUANTITY,
+	);
+	assert.equal(
+		ob.stopMarket({
+			id: "infinite-stop",
+			side: Side.BUY,
+			size: BigNumber(1),
+			stopPrice: infinity,
+		}).err?.code,
+		ErrorCodes.INVALID_CONDITIONAL_ORDER,
+	);
+	assert.equal(
+		ob.oco({
+			id: "infinite-stop-limit",
+			side: Side.SELL,
+			size: BigNumber(1),
+			price: BigNumber(110),
+			stopPrice: BigNumber(90),
+			stopLimitPrice: infinity,
+		}).err?.code,
+		ErrorCodes.INVALID_CONDITIONAL_ORDER,
+	);
+	ob.limit({
+		id: "resting-limit",
+		side: Side.BUY,
+		size: BigNumber(1),
+		price: BigNumber(90),
+	});
+	assert.equal(
+		ob.modify("resting-limit", { price: infinity }).err?.code,
+		ErrorCodes.INVALID_PRICE_OR_QUANTITY,
+	);
+	assert.doesNotThrow(
+		() =>
+			new OrderBook({
+				snapshot: ob.snapshot(),
+				experimentalConditionalOrders: true,
+			}),
+	);
+
+	const invalidPostOnly = new OrderBook();
+	assert.equal(
+		invalidPostOnly.limit({
+			id: "invalid-post-only",
+			side: Side.BUY,
+			size: BigNumber(1),
+			price: BigNumber(90),
+			// @ts-expect-error Runtime validation protects JavaScript consumers.
+			postOnly: "false",
+		}).err?.code,
+		ErrorCodes.INVALID_POST_ONLY,
+	);
+	assert.doesNotThrow(
+		() => new OrderBook({ snapshot: invalidPostOnly.snapshot() }),
+	);
+});
+
+void test("orderbook validates current snapshot continuation fields", () => {
+	const source = new OrderBook();
+	source.limit({
+		id: "post-only",
+		side: Side.BUY,
+		size: BigNumber(1),
+		price: BigNumber(90),
+		postOnly: true,
+	});
+
+	const missingPostOnly = source.snapshot();
+	Reflect.deleteProperty(missingPostOnly.bids[0].orders[0], "postOnly");
+	assertInvalidSnapshot(() => new OrderBook({ snapshot: missingPostOnly }));
+
+	const malformedPostOnly = source.snapshot();
+	(
+		malformedPostOnly.bids[0].orders[0] as unknown as {
+			postOnly: unknown;
+		}
+	).postOnly = "false";
+	assertInvalidSnapshot(() => new OrderBook({ snapshot: malformedPostOnly }));
+
+	const malformedSize = source.snapshot();
+	(malformedSize.bids[0].orders[0] as unknown as { size: unknown }).size =
+		"invalid";
+	assertInvalidSnapshot(() => new OrderBook({ snapshot: malformedSize }));
+
+	const conditionalSource = new OrderBook({
+		experimentalConditionalOrders: true,
+	});
+	conditionalSource.stopMarket({
+		id: "buy-stop",
+		side: Side.BUY,
+		size: BigNumber(1),
+		stopPrice: BigNumber(100),
+	});
+	const malformedStopSize = conditionalSource.snapshot();
+	(
+		malformedStopSize.stopBook.bids[0].orders[0] as unknown as {
+			size: unknown;
+		}
+	).size = "invalid";
+	assertInvalidSnapshot(
+		() =>
+			new OrderBook({
+				snapshot: malformedStopSize,
+				experimentalConditionalOrders: true,
+			}),
+	);
+});
+
+void test("orderbook rejects invalid snapshot market prices", () => {
+	const ob = new OrderBook();
+	for (const marketPrice of [
+		undefined,
+		null,
+		BigNumber(Number.NaN),
+		BigNumber(Number.POSITIVE_INFINITY),
+		BigNumber(-1),
+		"invalid",
+		Symbol("invalid"),
+	]) {
+		const snapshot = ob.snapshot();
+		(snapshot as unknown as { marketPrice: unknown }).marketPrice = marketPrice;
+		assertInvalidSnapshot(() => new OrderBook({ snapshot }));
 	}
 });
 

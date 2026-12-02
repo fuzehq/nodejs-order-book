@@ -7,10 +7,12 @@ export enum ERROR {
 	INVALID_CONDITIONAL_ORDER = "INVALID_CONDITIONAL_ORDER",
 	INVALID_JOURNAL_LOG = "INVALID_JOURNAL_LOG",
 	INVALID_ORDER_TYPE = "INVALID_ORDER_TYPE",
+	INVALID_POST_ONLY = "INVALID_POST_ONLY",
 	INVALID_PRICE = "INVALID_PRICE",
 	INVALID_PRICE_LEVEL = "INVALID_PRICE_LEVEL",
 	INVALID_PRICE_OR_QUANTITY = "INVALID_PRICE_OR_QUANTITY",
 	INVALID_QUANTITY = "INVALID_QUANTITY",
+	INVALID_SNAPSHOT = "INVALID_SNAPSHOT",
 	INVALID_SIDE = "INVALID_SIDE",
 	INVALID_TIF = "INVALID_TIF",
 	LIMIT_ORDER_FOK_NOT_FILLABLE = "LIMIT_ORDER_FOK_NOT_FILLABLE",
@@ -35,11 +37,13 @@ export const ErrorCodes: Record<ERROR, number> = {
 	[ERROR.INVALID_CONDITIONAL_ORDER]: 1108,
 	[ERROR.ORDER_ALREDY_EXISTS]: 1109,
 	[ERROR.ORDER_NOT_FOUND]: 1110,
+	[ERROR.INVALID_POST_ONLY]: 1111,
 
 	// 12xx Internal error
 	[ERROR.INSUFFICIENT_QUANTITY]: 1200,
 	[ERROR.INVALID_PRICE_LEVEL]: 1201,
 	[ERROR.INVALID_JOURNAL_LOG]: 1201,
+	[ERROR.INVALID_SNAPSHOT]: 1202,
 };
 
 export const ErrorMessages: Record<ERROR, string> = {
@@ -48,10 +52,12 @@ export const ErrorMessages: Record<ERROR, string> = {
 	[ERROR.INVALID_CONDITIONAL_ORDER]:
 		"Stop-Limit Order (BUY: marketPrice < stopPrice <= price, SELL: marketPrice > stopPrice >= price). Stop-Market Order (BUY: marketPrice < stopPrice, SELL: marketPrice > stopPrice). OCO order (BUY: price < marketPrice < stopPrice, SELL: price > marketPrice > stopPrice)",
 	[ERROR.INVALID_ORDER_TYPE]: "Supported order type are 'limit' and 'market'",
+	[ERROR.INVALID_POST_ONLY]: "Invalid postOnly: must be a boolean",
 	[ERROR.INVALID_PRICE]: "Invalid order price",
 	[ERROR.INVALID_PRICE_LEVEL]: "Invalid order price level",
 	[ERROR.INVALID_PRICE_OR_QUANTITY]: "Invalid order price or quantity",
 	[ERROR.INVALID_QUANTITY]: "Invalid order quantity",
+	[ERROR.INVALID_SNAPSHOT]: "Invalid snapshot format",
 	[ERROR.INVALID_SIDE]: "Invalid side: must be either 'sell' or 'buy'",
 	[ERROR.INVALID_TIF]:
 		"Invalid TimeInForce: must be one of 'GTC', 'IOC' or 'FOK'",
