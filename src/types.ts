@@ -129,6 +129,12 @@ export interface ILimitOrder {
 	makerQty: BigNumber;
 }
 
+/** Limit-order state required to resume matching behavior from a snapshot. */
+export interface SnapshotLimitOrder extends ILimitOrder {
+	postOnly: boolean;
+	ocoStopPrice?: BigNumber;
+}
+
 /**
  * Object object representation of a stop market order returned by the toObject() method.
  */
@@ -350,7 +356,9 @@ export interface OrderBookOptions {
 	 * Orderbook snapshot to restore from. The restoration
 	 * will be executed before processing any journal logs, if any.
 	 */
-	snapshot?: Snapshot;
+	snapshot?: SnapshotInput;
+	/** Explicitly accept non-empty legacy limit-only snapshots with legacy defaults. */
+	allowLegacySnapshot?: boolean;
 	/** Flag to enable journaling. */
 	enableJournaling?: boolean;
 	/** Array of journal logs. */
@@ -386,19 +394,21 @@ export interface OrderUpdateSize {
  * Interface to represent a snapshot of the order book
  */
 export interface Snapshot {
+	/** Current market price used when evaluating conditional orders. */
+	marketPrice: BigNumber;
 	/** List of ask orders, each with a price and a list of associated orders */
 	asks: Array<{
 		/** Price of the ask order */
 		price: BigNumber;
 		/** List of orders associated with this price */
-		orders: ILimitOrder[];
+		orders: SnapshotLimitOrder[];
 	}>;
 	/** List of bid orders, each with a price and a list of associated orders */
 	bids: Array<{
 		/** Price of the bid order */
 		price: BigNumber;
 		/** List of orders associated with this price */
-		orders: ILimitOrder[];
+		orders: SnapshotLimitOrder[];
 	}>;
 	stopBook: {
 		asks: Array<{
@@ -415,4 +425,35 @@ export interface Snapshot {
 	/** The id of the last operation inserted in the orderbook */
 	lastOp: number;
 }
+
+type SnapshotValue<T> = T extends BigNumber
+	? BigNumber.Value
+	: T extends Array<infer U>
+		? Array<SnapshotValue<U>>
+		: T extends object
+			? { [K in keyof T]: SnapshotValue<T[K]> }
+			: T;
+
+/** JSON-compatible snapshot accepted by the OrderBook constructor. */
+export type SerializedSnapshot = SnapshotValue<Snapshot>;
+
+interface LegacySnapshotState {
+	marketPrice?: never;
+	asks: Array<{
+		price: BigNumber;
+		orders: ILimitOrder[];
+	}>;
+	bids: Array<{
+		price: BigNumber;
+		orders: ILimitOrder[];
+	}>;
+	stopBook: Snapshot["stopBook"];
+	ts: number;
+	lastOp: number;
+}
+
+/** Snapshot shape emitted before marketPrice and full limit-order state were persisted. */
+export type LegacySnapshot = SnapshotValue<LegacySnapshotState>;
+
+export type SnapshotInput = Snapshot | SerializedSnapshot | LegacySnapshot;
 /* node:coverage enable */
